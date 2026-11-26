@@ -1,15 +1,11 @@
-"""資料夾批次轉檔工具（Windows 10/11）。
+"""「資料夾批次」分頁（由 app.py 的主視窗載入）。
 
 把清單中每個資料夾「直接層」的圖片轉成 JPG，成功後原圖移到資源回收桶。
-與主程式 app.py 不同：清單以「資料夾」為單位、且會刪除原檔（交易式、逐夾處理）。
-
-啟動：python folder_app.py
-需要：Pillow、send2trash、tkinterdnd2（見 requirements.txt）
+與「檔案轉檔」分頁不同：清單以「資料夾」為單位、且會刪除原檔（交易式、逐夾處理）。
 """
 
 from __future__ import annotations
 
-import json
 import sys
 import threading
 from pathlib import Path
@@ -26,10 +22,9 @@ from tkinter import (
 from tkinter import ttk
 
 from folder_core import list_source_images, process_folders
-from taskbar import TaskbarProgress
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    from tkinterdnd2 import DND_FILES
 
     _DND_OK = True
 except ImportError:  # pragma: no cover
@@ -46,35 +41,19 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def _config_path() -> Path:
-    # 用獨立設定檔，避免與主程式 app.py 的 config.json 互相覆蓋。
-    return _base_dir() / "folder_config.json"
-
-
 class FolderApp:
-    def __init__(self, root: Tk):
+    """「資料夾批次」分頁。建在 parent（分頁 frame）裡；視窗與設定檔由 app.main 管理。"""
+
+    def __init__(self, root: Tk, parent, settings: dict, taskbar, on_busy):
         self.root = root
-        root.title("資料夾批次轉檔")
-        root.minsize(500, 560)
-        self._center_window(560, 620)
-
+        self.on_busy = on_busy  # on_busy(True/False)：處理中鎖住/解鎖分頁切換
         self.folders: list[Path] = []
-        settings = self._load_settings()
-        self.quality = self._clamp_quality(settings.get("quality", 90))
-        self._build_ui()
-        self.taskbar = TaskbarProgress(root)  # 工作列圖示進度（Windows；其他平台 no-op）
-
-        # 關閉視窗時把當下設定存下來
-        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.quality = self._clamp_quality(settings.get("folder_quality", 90))
+        self.taskbar = taskbar  # 工作列圖示進度（兩個分頁共用一個）
+        self._build_ui(parent)
 
     # ---------- UI ----------
-    def _center_window(self, w, h):
-        self.root.update_idletasks()
-        x = max(0, (self.root.winfo_screenwidth() - w) // 2)
-        y = max(0, (self.root.winfo_screenheight() - h) // 2)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-
-    def _build_ui(self):
+    def _build_ui(self, parent):
         style = ttk.Style()
         style.configure("TButton", padding=5)
         style.configure("Muted.TLabel", foreground=_MUTED)
@@ -84,7 +63,7 @@ class FolderApp:
         style.configure("TLabelframe.Label", font=("", 10, "bold"))
         style.configure("Go.TButton", padding=8, font=("", 10, "bold"))
 
-        outer = ttk.Frame(self.root, padding=14)
+        outer = ttk.Frame(parent, padding=14)
         outer.pack(fill=BOTH, expand=True)
 
         # 破壞性行為警語
@@ -236,6 +215,7 @@ class FolderApp:
             return
 
         self.run_btn.config(state="disabled")
+        self.on_busy(True)
         self.progress.config(value=0, maximum=max(total_imgs, 1))
         self._set_status("處理中…")
         tmp_root = _base_dir() / "tmp"
@@ -268,12 +248,14 @@ class FolderApp:
 
     def _fatal(self, exc):
         self.run_btn.config(state="normal")
+        self.on_busy(False)
         self.taskbar.clear()
         messagebox.showerror("發生錯誤", f"處理時發生未預期的錯誤：\n{exc}")
         self._set_status("發生錯誤", kind="error")
 
     def _finish(self, results):
         self.run_btn.config(state="normal")
+        self.on_busy(False)
         self.taskbar.clear()  # 移除工作列進度條
 
         ok = [r for r in results if r["status"] == "ok"]
@@ -325,34 +307,6 @@ class FolderApp:
         except (TypeError, ValueError):
             return 90
 
-    def _load_settings(self) -> dict:
-        try:
-            with open(_config_path(), encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
-
-    def _save_settings(self):
-        path = _config_path()
-        data = {"quality": self.quality}
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except OSError as exc:
-            print(f"[warn] 無法儲存設定到 {path}: {exc}")
-
-    def _on_close(self):
-        self._save_settings()
-        self.root.destroy()
-
-
-def main():
-    root = TkinterDnD.Tk() if _DND_OK else Tk()
-    FolderApp(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
+    def settings(self) -> dict:
+        """目前設定，供 app.main 在關閉時寫回 config.json。"""
+        return {"folder_quality": self.quality}

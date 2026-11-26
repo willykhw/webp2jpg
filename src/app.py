@@ -1,8 +1,10 @@
 """圖片轉檔小工具（Windows 10/11）。
 
-輸入 WebP/PNG/JPG/BMP/GIF/TIFF，輸出 JPG/PNG/WEBP，可調品質。
+一個視窗、兩個分頁：
+  - 檔案轉檔（ConverterApp）：輸入 WebP/PNG/JPG/BMP/GIF/TIFF，輸出 JPG/PNG/WEBP，可調品質、可改名。
+  - 資料夾批次（folder_app.FolderApp）：資料夾內圖片就地轉 JPG，原圖移到資源回收桶。
 啟動：python app.py
-需要：Pillow、tkinterdnd2（見 requirements.txt）
+需要：Pillow、tkinterdnd2、send2trash（見 requirements.txt）
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from tkinter import (
 from tkinter import ttk
 
 from converter import INPUT_EXTS, OUTPUT_FORMATS, convert_batch, target_extension
+from folder_app import FolderApp
 from rename_ops import external_conflicts, plan_renames, rename_in_place
 from taskbar import TaskbarProgress
 
@@ -40,7 +43,7 @@ except ImportError:  # pragma: no cover - 取決於執行環境是否安裝
 _MUTED = "#777777"
 
 
-def _config_path() -> Path:
+def _config_path(name: str = "config.json") -> Path:
     """設定檔位置：跟程式放在同一個資料夾（webp2jpg/config.json）。
 
     注意 --onefile 打包後 __file__ 會指到暫存解壓區，所以要判斷是否被凍結：
@@ -51,20 +54,18 @@ def _config_path() -> Path:
         base = Path(sys.executable).parent
     else:
         base = Path(__file__).resolve().parent
-    return base / "config.json"
+    return base / name
 
 
 class ConverterApp:
-    def __init__(self, root: Tk):
-        self.root = root
-        root.title("圖片轉檔小工具")
-        root.minsize(500, 780)
-        self._center_window(580, 800)
+    """「檔案轉檔」分頁。建在 parent（分頁 frame）裡；視窗與設定檔由 main 管理。"""
 
+    def __init__(self, root: Tk, parent, settings: dict, taskbar, on_busy):
+        self.root = root
+        self.on_busy = on_busy  # on_busy(True/False)：處理中鎖住/解鎖分頁切換
         self.files: list[Path] = []
 
-        # 讀回上次的設定
-        settings = self._load_settings()
+        # 讀回上次的設定（由 main 傳入）
         self.output_dir = StringVar(value=settings.get("output_dir", ""))
         self.quality = self._clamp_quality(settings.get("quality", 90))
         self.use_source_dir = BooleanVar(value=bool(settings.get("use_source_dir", False)))
@@ -76,21 +77,10 @@ class ConverterApp:
         valid_start = start.isascii() and start.isdigit() and 1 <= len(start) <= 4
         self.rename_start = StringVar(value=start if valid_start else "1")
 
-        self._build_ui()
-        self.taskbar = TaskbarProgress(root)  # 工作列圖示進度（Windows；其他平台 no-op）
-
-        # 關閉視窗時把當下設定存下來
-        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.taskbar = taskbar  # 工作列圖示進度（兩個分頁共用一個）
+        self._build_ui(parent)
 
     # ---------- UI 佈局 ----------
-    def _center_window(self, w: int, h: int):
-        # 讓視窗開在螢幕正中央（只設大小時，系統預設常把視窗擺到偏左上）。
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        x = max(0, (sw - w) // 2)
-        y = max(0, (sh - h) // 2)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _setup_style(self):
         # 沿用系統原生主題（可調的元件看起來就明顯可調），只做少量間距與字重調整。
@@ -102,9 +92,9 @@ class ConverterApp:
         style.configure("TLabelframe.Label", font=("", 10, "bold"))
         style.configure("Go.TButton", padding=8, font=("", 10, "bold"))
 
-    def _build_ui(self):
+    def _build_ui(self, parent):
         self._setup_style()
-        outer = ttk.Frame(self.root, padding=14)
+        outer = ttk.Frame(parent, padding=14)
         outer.pack(fill=BOTH, expand=True)
 
         self._build_source_section(outer)
@@ -417,6 +407,7 @@ class ConverterApp:
         out_stems = [stem for _, stem in jobs]
 
         self.convert_btn.config(state="disabled")
+        self.on_busy(True)
         self.progress.config(value=0, maximum=len(jobs))
         self._set_status("轉檔中…")
 
@@ -469,6 +460,7 @@ class ConverterApp:
             return
 
         self.convert_btn.config(state="disabled")
+        self.on_busy(True)
         self.progress.config(value=0, maximum=len(plan))
         self._set_status("改名中…")
         threading.Thread(
@@ -489,6 +481,7 @@ class ConverterApp:
 
     def _finish_rename(self, successes, failures, skipped):
         self.convert_btn.config(state="normal")
+        self.on_busy(False)
         self.taskbar.clear()
         self._drop_from_list([src for src, _ in successes])  # 成功的從清單移除
 
@@ -638,6 +631,7 @@ class ConverterApp:
 
     def _finish(self, successes, failures, skipped, succeeded_srcs):
         self.convert_btn.config(state="normal")
+        self.on_busy(False)
         # 成功的從清單移除（全部成功時清單即清空）；失敗的留在清單上供檢視/重試
         self._drop_from_list(succeeded_srcs)
         self.taskbar.clear()  # 移除工作列進度條
@@ -681,18 +675,9 @@ class ConverterApp:
         except (TypeError, ValueError):
             return 90
 
-    def _load_settings(self) -> dict:
-        # 設定檔不存在或壞掉都不該讓程式開不起來，靜默退回預設
-        try:
-            with open(_config_path(), encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
-
-    def _save_settings(self):
-        path = _config_path()
-        data = {
+    def settings(self) -> dict:
+        """目前設定，供 main 在關閉時寫回 config.json。"""
+        return {
             "output_dir": self.output_dir.get().strip(),
             "quality": self.quality,
             "use_source_dir": self.use_source_dir.get(),
@@ -701,22 +686,79 @@ class ConverterApp:
             "rename_on": self.rename_on.get(),
             "rename_start": self.rename_start.get() or "1",
         }
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except OSError as exc:
-            # 存不起來不影響使用，但要讓使用者知道（Rule 12：失敗要浮出來）
-            print(f"[warn] 無法儲存設定到 {path}: {exc}")
 
-    def _on_close(self):
-        self._save_settings()
-        self.root.destroy()
+
+def _load_settings() -> dict:
+    # 設定檔不存在或壞掉都不該讓程式開不起來，靜默退回預設
+    try:
+        with open(_config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        data = data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if "folder_quality" not in data:
+        # 合併前資料夾工具用獨立的 folder_config.json；第一次啟動沿用其品質
+        try:
+            with open(_config_path("folder_config.json"), encoding="utf-8") as f:
+                old = json.load(f)
+            if isinstance(old, dict) and "quality" in old:
+                data["folder_quality"] = old["quality"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return data
+
+
+def _save_settings(data: dict):
+    path = _config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        # 存不起來不影響使用，但要讓使用者知道（Rule 12：失敗要浮出來）
+        print(f"[warn] 無法儲存設定到 {path}: {exc}")
+
+
+def _center_window(root, w: int, h: int):
+    # 讓視窗開在螢幕正中央（只設大小時，系統預設常把視窗擺到偏左上）。
+    root.update_idletasks()
+    x = max(0, (root.winfo_screenwidth() - w) // 2)
+    y = max(0, (root.winfo_screenheight() - h) // 2)
+    root.geometry(f"{w}x{h}+{x}+{y}")
 
 
 def main():
     root = TkinterDnD.Tk() if _DND_OK else Tk()
-    ConverterApp(root)
+    root.title("圖片轉檔小工具")
+    root.minsize(520, 820)
+    _center_window(root, 600, 840)
+
+    settings = _load_settings()
+    taskbar = TaskbarProgress(root)  # 工作列圖示進度（Windows；其他平台 no-op）
+
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill=BOTH, expand=True)
+
+    def set_busy(busy: bool):
+        # 處理中鎖住其他分頁：工作列進度條只有一條，兩邊同時跑會互相覆蓋
+        current = notebook.index("current")
+        for i in range(notebook.index("end")):
+            if i != current:
+                notebook.tab(i, state="disabled" if busy else "normal")
+
+    file_tab = ttk.Frame(notebook)
+    folder_tab = ttk.Frame(notebook)
+    notebook.add(file_tab, text=" 檔案轉檔 ")
+    notebook.add(folder_tab, text=" 資料夾批次 ")
+    converter = ConverterApp(root, file_tab, settings, taskbar, set_busy)
+    folder = FolderApp(root, folder_tab, settings, taskbar, set_busy)
+
+    def on_close():
+        # 關閉視窗時把兩個分頁的設定一起存回 config.json
+        _save_settings({**converter.settings(), **folder.settings()})
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
     root.mainloop()
 
 
